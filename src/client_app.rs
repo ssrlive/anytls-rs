@@ -89,6 +89,7 @@ pub async fn run_client(
         dialer,
         padding,
         std::time::Duration::from_secs(30),
+        args.max_streams_per_session,
         std::time::Duration::from_secs(3600),
         connection_limit,
     );
@@ -469,6 +470,7 @@ mod listener_tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(30),
+            16,
             DEFAULT_MAX_SESSION_AGE,
         );
         let slots = Arc::new(Semaphore::new(1));

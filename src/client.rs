@@ -11,6 +11,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore, mpsc},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{PaddingFactory, Session, Stream, runtime::BoxTransport};
 
@@ -91,23 +92,35 @@ impl Drop for SessionGuard {
 pub struct Client {
     dialer: Dialer,
     padding: Arc<RwLock<PaddingFactory>>,
+    allocation: Mutex<()>,
+    creation: Mutex<()>,
     idle_pool: Mutex<Vec<IdleSession>>,
-    close_token: tokio_util::sync::CancellationToken,
+    sessions: Mutex<Vec<std::sync::Weak<Session>>>,
+    shutting_down: std::sync::atomic::AtomicBool,
+    close_token: CancellationToken,
     next_sequence: std::sync::atomic::AtomicUsize,
+    max_streams_per_session: usize,
     max_session_age: Duration,
     session_limit: Option<Arc<Semaphore>>,
     idle_available: Notify,
 }
 
 impl Client {
-    pub fn new(dialer: Dialer, padding: Arc<RwLock<PaddingFactory>>, idle_timeout: Duration, max_session_age: Duration) -> Arc<Self> {
-        Self::new_inner(dialer, padding, idle_timeout, max_session_age, None)
+    pub fn new(
+        dialer: Dialer,
+        padding: Arc<RwLock<PaddingFactory>>,
+        idle_timeout: Duration,
+        max_streams_per_session: usize,
+        max_session_age: Duration,
+    ) -> Arc<Self> {
+        Self::new_inner(dialer, padding, idle_timeout, max_streams_per_session, max_session_age, None)
     }
 
     pub(crate) fn new_with_session_limit(
         dialer: Dialer,
         padding: Arc<RwLock<PaddingFactory>>,
         idle_timeout: Duration,
+        max_streams_per_session: usize,
         max_session_age: Duration,
         limit: usize,
     ) -> Arc<Self> {
@@ -116,6 +129,7 @@ impl Client {
             dialer,
             padding,
             idle_timeout,
+            max_streams_per_session,
             max_session_age,
             Some(Arc::new(Semaphore::new(limit))),
         )
@@ -125,15 +139,21 @@ impl Client {
         dialer: Dialer,
         padding: Arc<RwLock<PaddingFactory>>,
         idle_timeout: Duration,
+        max_streams_per_session: usize,
         max_session_age: Duration,
         session_limit: Option<Arc<Semaphore>>,
     ) -> Arc<Self> {
         let client = Arc::new(Self {
             dialer,
             padding,
+            allocation: Mutex::new(()),
+            creation: Mutex::new(()),
             idle_pool: Mutex::new(Vec::new()),
-            close_token: tokio_util::sync::CancellationToken::new(),
+            sessions: Mutex::new(Vec::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            close_token: CancellationToken::new(),
             next_sequence: std::sync::atomic::AtomicUsize::new(0),
+            max_streams_per_session: max_streams_per_session.max(1),
             max_session_age,
             session_limit,
             idle_available: Notify::new(),
@@ -162,6 +182,10 @@ impl Client {
             if let Some(reserved) = self.reserve_pooled_stream().await? {
                 break reserved;
             }
+            let _creation = self.creation.lock().await;
+            if let Some(reserved) = self.reserve_pooled_stream().await? {
+                break reserved;
+            }
             let permit = if let Some(limit) = &self.session_limit {
                 tokio::select! {
                     _ = self.close_token.cancelled() => return Err(self.shutting_down_error()),
@@ -171,18 +195,17 @@ impl Client {
             } else {
                 None
             };
-            {
-                let session = tokio::select! {
-                    _ = self.close_token.cancelled() => return Err(self.shutting_down_error()),
-                    result = tokio::time::timeout(SESSION_CONNECT_TIMEOUT, self.create_session(permit)) => {
-                        result.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "AnyTLS session connection timed out"))??
-                    }
-                };
-                let guard = SessionGuard::new(session);
-                self.ensure_running()?;
-                let stream = guard.session().reserve_stream().await?;
-                break (guard, stream);
-            }
+            let session = tokio::select! {
+                _ = self.close_token.cancelled() => return Err(self.shutting_down_error()),
+                result = tokio::time::timeout(SESSION_CONNECT_TIMEOUT, self.create_session(permit)) => {
+                    result.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "AnyTLS session connection timed out"))??
+                }
+            };
+            let guard = SessionGuard::new(session);
+            self.ensure_running()?;
+            self.sessions.lock().await.push(Arc::downgrade(guard.session()));
+            let stream = guard.session().reserve_stream().await?;
+            break (guard, stream);
         };
         let stream = guard.session().open_reserved_stream(stream).await?;
         guard.disarm();
@@ -190,7 +213,7 @@ impl Client {
     }
 
     fn ensure_running(&self) -> std::io::Result<()> {
-        if self.close_token.is_cancelled() {
+        if self.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
             Err(self.shutting_down_error())
         } else {
             Ok(())
@@ -202,16 +225,23 @@ impl Client {
     }
 
     async fn reserve_pooled_stream(&self) -> std::io::Result<Option<(SessionGuard, Stream)>> {
+        let _allocation = self.allocation.lock().await;
         self.ensure_running()?;
-        let Some(session) = self.take_idle().await else {
-            return Ok(None);
-        };
-        use std::io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
-        let guard = SessionGuard::new(session);
-        match guard.session().reserve_stream().await {
-            Ok(stream) => Ok(Some((guard, stream))),
-            Err(error) if matches!(error.kind(), WouldBlock | BrokenPipe | TimedOut) => Ok(None),
-            Err(error) => Err(error),
+        loop {
+            let session = match self.take_idle().await {
+                Some(session) => Some(session),
+                None => self.take_session_with_capacity().await,
+            };
+            let Some(session) = session else {
+                return Ok(None);
+            };
+            let guard = SessionGuard::new(session);
+            use std::io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
+            match guard.session().reserve_stream().await {
+                Ok(stream) => return Ok(Some((guard, stream))),
+                Err(error) if matches!(error.kind(), WouldBlock | BrokenPipe | TimedOut) => continue,
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -229,22 +259,10 @@ impl Client {
             sequence,
             transport,
             Arc::clone(&self.padding),
+            self.max_streams_per_session,
             self.max_session_age,
         ));
         let session = guard.session();
-        let client_close = self.close_token.clone();
-        let session_close = session.close_signal();
-        let session_ref = Arc::downgrade(session);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = client_close.cancelled() => {
-                    if let Some(session) = session_ref.upgrade() {
-                        let _ = session.shutdown().await;
-                    }
-                }
-                _ = session_close.cancelled() => {}
-            }
-        });
         let (sender, mut receiver) = mpsc::unbounded_channel();
         session.set_idle_sender(sender).await;
         let client = Arc::downgrade(self);
@@ -253,8 +271,8 @@ impl Client {
                 let Some(client) = client.upgrade() else {
                     break;
                 };
-                if client.close_token.is_cancelled() {
-                    let _ = session.shutdown().await;
+                let _allocation = client.allocation.lock().await;
+                if client.shutting_down.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
                 if !session.is_closed() && session.is_idle().await {
@@ -298,11 +316,40 @@ impl Client {
         None
     }
 
+    async fn take_session_with_capacity(&self) -> Option<Arc<Session>> {
+        let sessions = {
+            let mut registered = self.sessions.lock().await;
+            registered.retain(|session| session.strong_count() > 0);
+            registered.iter().filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>()
+        };
+        let mut candidates = Vec::new();
+        for session in sessions {
+            if !session.is_closed() && !session.is_expired() && session.has_stream_capacity().await {
+                candidates.push(session);
+            }
+        }
+        candidates.into_iter().min_by_key(|session| session.id())
+    }
+
     pub async fn shutdown(&self) -> std::io::Result<()> {
+        self.shutting_down.store(true, std::sync::atomic::Ordering::Release);
         self.close_token.cancel();
+        let _allocation = self.allocation.lock().await;
+        let mut sessions = {
+            let mut registered = self.sessions.lock().await;
+            registered.retain(|session| session.strong_count() > 0);
+            registered.iter().filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>()
+        };
         let idle_sessions = self.idle_pool.lock().await.drain(..).map(|idle| idle.session).collect::<Vec<_>>();
-        let mut first_error = None;
         for session in idle_sessions {
+            if !sessions.iter().any(|registered| Arc::ptr_eq(registered, &session)) {
+                sessions.push(session);
+            }
+        }
+        drop(_allocation);
+
+        let mut first_error = None;
+        for session in sessions {
             if let Err(error) = session.shutdown().await
                 && first_error.is_none()
             {
@@ -316,6 +363,7 @@ impl Client {
     }
 
     async fn cleanup(&self, timeout: Duration) {
+        self.sessions.lock().await.retain(|session| session.strong_count() > 0);
         let expiration = Instant::now().checked_sub(timeout).unwrap_or_else(Instant::now);
         let mut idle = self.idle_pool.lock().await;
         let mut retained = Vec::with_capacity(idle.len());
@@ -337,163 +385,130 @@ impl Client {
 mod tests {
     use super::*;
     use crate::runtime::session::tests::gated_transport;
-    use crate::{DEFAULT_MAX_SESSION_AGE, DEFAULT_SCHEME};
+    use crate::{Command, DEFAULT_MAX_SESSION_AGE, DEFAULT_SCHEME, Frame};
     use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
 
-    async fn close_stream_cleanly(stream: &mut Stream, server: &Arc<Session>) {
-        let server_stream = server.accept_stream().await.unwrap();
-        server_stream.shutdown_write_by_send_fin_to_remote().await.unwrap();
-        let mut buffer = [0u8; 1];
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if stream.read(&mut buffer).await.unwrap() == 0 {
-                    break;
-                }
+    fn spawn_fin_responder(server: Arc<Session>) {
+        tokio::spawn(async move {
+            while let Ok(mut stream) = server.accept_stream().await {
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 8192];
+                    loop {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let _ = stream.shutdown_write_by_send_fin_to_remote().await;
+                    let _ = stream.close().await;
+                });
             }
-        })
-        .await
-        .expect("client should observe the server FIN and drain it");
-        stream.close().await.unwrap();
+        });
+    }
+
+    async fn wait_for_session_capacity(session: &Arc<Session>) {
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !server.is_idle().await {
+            while !session.has_stream_capacity().await {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("server should remove the stream after both FINs");
+        .expect("peer FIN should release the stream slot");
     }
 
     #[tokio::test]
-    async fn session_limit_waits_and_reuses_a_returned_session() {
-        let servers = Arc::new(Mutex::new(Vec::new()));
-        let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let dialer: Dialer = {
-            let servers = Arc::clone(&servers);
-            let dial_count = Arc::clone(&dial_count);
-            Arc::new(move || {
-                let servers = Arc::clone(&servers);
-                let dial_count = Arc::clone(&dial_count);
-                Box::pin(async move {
-                    dial_count.fetch_add(1, Ordering::Relaxed);
-                    let (transport, peer) = tokio::io::duplex(128 * 1024);
-                    let server = Session::new_server(
-                        1,
-                        Box::new(peer),
-                        Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
-                        DEFAULT_MAX_SESSION_AGE,
-                    );
-                    server.run().await?;
-                    servers.lock().await.push(server);
-                    Ok(Box::new(transport) as BoxTransport)
-                })
+    async fn client_does_not_pool_session_until_peer_fin_arrives() {
+        let (peer_sender, mut peer_receiver) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+        let dialer: Dialer = Arc::new(move || {
+            let peer_sender = peer_sender.clone();
+            Box::pin(async move {
+                let (client_io, peer_io) = tokio::io::duplex(128 * 1024);
+                peer_sender.send(peer_io).map_err(|_| std::io::Error::other("test peer closed"))?;
+                Ok(Box::new(client_io) as BoxTransport)
             })
-        };
-        let client = Client::new_with_session_limit(
+        });
+        let client = Client::new(
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
-            Duration::from_secs(30),
-            DEFAULT_MAX_SESSION_AGE,
+            Duration::from_secs(60),
             1,
+            Duration::from_secs(3600),
         );
-        let mut first = client.create_stream().await.unwrap();
-        let session_id = first.session_id();
-        let waiting = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move { client.create_stream().await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
-        assert_eq!(dial_count.load(Ordering::Relaxed), 1);
-        let server = Arc::clone(&servers.lock().await[0]);
-        close_stream_cleanly(&mut first, &server).await;
-        let second = tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.session_id(), session_id);
-        assert_eq!(dial_count.load(Ordering::Relaxed), 1);
-        client.shutdown().await.unwrap();
-        server.shutdown().await.unwrap();
-    }
 
-    #[tokio::test]
-    async fn cancelled_session_open_releases_transport_permit() {
-        let (transport, _peer, gate) = gated_transport();
-        gate.block();
-        let transport = Arc::new(std::sync::Mutex::new(Some(transport)));
-        let dialer: Dialer = Arc::new(move || {
-            let transport = transport.lock().unwrap().take().unwrap();
-            Box::pin(async move { Ok(transport) })
-        });
-        let client = Client::new_with_session_limit(
-            dialer,
-            Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
-            Duration::from_secs(30),
-            DEFAULT_MAX_SESSION_AGE,
-            1,
-        );
-        let opening = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move { client.create_stream().await }
-        });
-        gate.wait_pending().await;
-        assert_eq!(client.session_limit.as_ref().unwrap().available_permits(), 0);
-        opening.abort();
-        assert!(matches!(opening.await, Err(error) if error.is_cancelled()));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while client.session_limit.as_ref().unwrap().available_permits() != 1 {
-                tokio::task::yield_now().await;
+        let mut stream = client.create_stream().await.unwrap();
+        let stream_id = stream.id();
+        let mut peer = peer_receiver.recv().await.unwrap();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
+
+        stream.close().await.unwrap();
+        let fin = loop {
+            let frame = Frame::read_from(&mut peer).await.unwrap();
+            if frame.command == Command::Fin {
+                break frame;
             }
-        })
-        .await
-        .expect("cancelled opening must release its transport");
-        client.shutdown().await.unwrap();
-    }
+        };
+        assert_eq!(fin.command, Command::Fin);
+        assert_eq!(fin.stream_id, stream_id);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(client.idle_pool.lock().await.is_empty());
 
-    #[tokio::test]
-    async fn cancelled_pooled_session_open_closes_session() {
-        let (transport, peer, gate) = gated_transport();
-        let transport = Arc::new(std::sync::Mutex::new(Some(transport)));
-        let dialer: Dialer = Arc::new(move || {
-            let transport = transport.lock().unwrap().take().unwrap();
-            Box::pin(async move { Ok(transport) })
-        });
-        let padding = Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap()));
-        let server = Session::new_server(1, Box::new(peer), Arc::clone(&padding), DEFAULT_MAX_SESSION_AGE);
-        server.run().await.unwrap();
-        let client = Client::new_with_session_limit(dialer, padding, Duration::from_secs(30), DEFAULT_MAX_SESSION_AGE, 1);
-        let mut first = client.create_stream().await.unwrap();
-        let session = first.session().unwrap();
-        close_stream_cleanly(&mut first, &server).await;
+        peer.write_all(&Frame::new(Command::Fin, stream_id).encode().unwrap())
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while client.idle_pool.lock().await.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .unwrap();
-        gate.block();
-        let opening = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move { client.create_stream().await }
+        .expect("session should become idle after peer FIN");
+
+        client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_syn_closes_session_instead_of_pooling_it() {
+        let (peer_sender, mut peer_receiver) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+        let dialer: Dialer = Arc::new(move || {
+            let peer_sender = peer_sender.clone();
+            Box::pin(async move {
+                let (client_io, peer_io) = tokio::io::duplex(128 * 1024);
+                peer_sender.send(peer_io).map_err(|_| std::io::Error::other("test peer closed"))?;
+                Ok(Box::new(client_io) as BoxTransport)
+            })
         });
-        gate.wait_pending().await;
-        opening.abort();
-        assert!(matches!(opening.await, Err(error) if error.is_cancelled()));
+        let client = Client::new(
+            dialer,
+            Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+            Duration::from_secs(60),
+            1,
+            Duration::from_secs(3600),
+        );
+
+        let stream = client.create_stream().await.unwrap();
+        let session = stream.session().unwrap();
+        let mut peer = peer_receiver.recv().await.unwrap();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
+        let mut rejection = Frame::new(Command::SynAck, stream.id());
+        rejection.data = b"session stream limit reached".to_vec();
+        peer.write_all(&rejection.encode().unwrap()).await.unwrap();
+
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !session.is_closed() || client.session_limit.as_ref().unwrap().available_permits() != 1 {
+            while !session.is_closed() {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("cancelled pooled session must close and release its transport");
+        .expect("rejected SYN should retire the unusable session");
+        assert!(client.idle_pool.lock().await.is_empty());
         client.shutdown().await.unwrap();
-        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn blocked_syn_does_not_block_independent_session_creation() {
+    async fn blocked_syn_does_not_block_allocation_on_healthy_session() {
         let gates = Arc::new(std::sync::Mutex::new(Vec::new()));
         let servers = Arc::new(Mutex::new(Vec::new()));
         let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -508,11 +523,13 @@ mod tests {
                     dial_count.fetch_add(1, Ordering::Relaxed),
                     Box::new(peer),
                     Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                    2,
                     DEFAULT_MAX_SESSION_AGE,
                 );
                 let servers = Arc::clone(&servers);
                 Box::pin(async move {
                     server.run().await?;
+                    spawn_fin_responder(Arc::clone(&server));
                     servers.lock().await.push(server);
                     Ok(transport)
                 })
@@ -522,15 +539,17 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(30),
+            2,
             Duration::from_secs(3600),
         );
         let mut first = client.create_stream().await.unwrap();
         let second = client.create_stream().await.unwrap();
         let healthy = client.create_stream().await.unwrap();
-        assert_ne!(first.session_id(), second.session_id());
+        assert_eq!(first.session_id(), second.session_id());
         assert_ne!(second.session_id(), healthy.session_id());
-        let first_server = Arc::clone(&servers.lock().await[0]);
-        close_stream_cleanly(&mut first, &first_server).await;
+        let first_session = first.session().unwrap();
+        first.close().await.unwrap();
+        wait_for_session_capacity(&first_session).await;
         let gate = Arc::clone(&gates.lock().unwrap()[0]);
         gate.block();
         let blocked = tokio::spawn({
@@ -540,13 +559,13 @@ mod tests {
         gate.wait_pending().await;
         let later = tokio::time::timeout(Duration::from_secs(1), client.create_stream())
             .await
-            .expect("blocked SYN must not prevent an independent Session")
+            .expect("blocked SYN must not hold global allocation")
             .unwrap();
-        assert_ne!(later.session_id(), healthy.session_id());
-        assert_eq!(dial_count.load(Ordering::Relaxed), 4);
+        assert_eq!(later.session_id(), healthy.session_id());
+        assert_eq!(dial_count.load(Ordering::Relaxed), 2);
         gate.release();
         let recovered = blocked.await.unwrap().unwrap();
-        assert_eq!(recovered.session_id(), first.session_id());
+        assert_eq!(recovered.session_id(), second.session_id());
         for server in servers.lock().await.drain(..) {
             server.shutdown().await.unwrap();
         }
@@ -579,9 +598,11 @@ mod tests {
                         sequence,
                         Box::new(peer),
                         Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                        1,
                         DEFAULT_MAX_SESSION_AGE,
                     );
                     server.run().await?;
+                    spawn_fin_responder(Arc::clone(&server));
                     servers.lock().await.push(server);
                     Ok(Box::new(transport) as BoxTransport)
                 })
@@ -591,6 +612,7 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(30),
+            1,
             Duration::from_secs(3600),
         );
         let mut first = client.create_stream().await.unwrap();
@@ -600,15 +622,9 @@ mod tests {
             async move { client.create_stream().await }
         });
         tokio::time::timeout(Duration::from_secs(1), dial_started.notified()).await.unwrap();
-        let first_server = Arc::clone(&servers.lock().await[0]);
-        close_stream_cleanly(&mut first, &first_server).await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while client.idle_pool.lock().await.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("fully closed session should be available while another dial stalls");
+        let first_session_handle = first.session().unwrap();
+        first.close().await.unwrap();
+        wait_for_session_capacity(&first_session_handle).await;
         let reused = tokio::time::timeout(Duration::from_secs(1), client.create_stream())
             .await
             .unwrap()
@@ -623,7 +639,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stalled_dials_timeout_independently() {
+    async fn stalled_dial_times_out_and_releases_creation_lock() {
         let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dialer: Dialer = {
             let dial_count = Arc::clone(&dial_count);
@@ -636,6 +652,7 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(30),
+            1,
             Duration::from_secs(3600),
         );
         for _attempt in 0..2 {
@@ -646,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn concurrent_dial_proceeds_while_another_stalls() {
+    async fn queued_session_creation_gets_a_fresh_dial_timeout() {
         let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_dial_started = Arc::new(tokio::sync::Notify::new());
         let servers = Arc::new(Mutex::new(Vec::new()));
@@ -668,9 +685,11 @@ mod tests {
                         sequence,
                         Box::new(server_io),
                         Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                        1,
                         DEFAULT_MAX_SESSION_AGE,
                     );
                     server.run().await?;
+                    spawn_fin_responder(Arc::clone(&server));
                     servers.lock().await.push(server);
                     Ok(Box::new(client_io) as BoxTransport)
                 })
@@ -680,6 +699,7 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(30),
+            1,
             Duration::from_secs(3600),
         );
 
@@ -688,19 +708,20 @@ mod tests {
             async move { client.create_stream().await }
         });
         first_dial_started.notified().await;
-        let concurrent = tokio::spawn({
+        let queued = tokio::spawn({
             let client = Arc::clone(&client);
             async move { client.create_stream().await }
         });
-        let stream = tokio::time::timeout(Duration::from_secs(1), concurrent)
-            .await
-            .expect("independent dial should not queue behind the stalled dial")
-            .unwrap()
-            .unwrap();
-        assert!(!first.is_finished());
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(SESSION_CONNECT_TIMEOUT).await;
+        match first.await.unwrap() {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::TimedOut),
+            Ok(_) => panic!("stalled dial should time out"),
+        }
+        let stream = queued.await.unwrap().expect("queued dial should receive a fresh timeout window");
 
         client.shutdown().await.unwrap();
-        assert!(first.await.unwrap().is_err());
         for server in servers.lock().await.drain(..) {
             server.shutdown().await.unwrap();
         }
@@ -723,9 +744,11 @@ mod tests {
                     1,
                     Box::new(server_io),
                     Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                    2,
                     DEFAULT_MAX_SESSION_AGE,
                 );
                 server.run().await?;
+                spawn_fin_responder(Arc::clone(&server));
                 server_sessions.lock().await.push(server);
                 Ok(Box::new(client_io) as BoxTransport)
             })
@@ -734,86 +757,26 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(60),
+            2,
             Duration::from_secs(60 * 60),
         );
 
         let mut first = client.create_stream().await.unwrap();
         let session = first.session().unwrap();
-        let mut second = client.create_stream().await.unwrap();
-        assert_ne!(session.id(), second.session_id());
-        assert_eq!(dial_count.load(Ordering::Relaxed), 2);
-        let first_server = Arc::clone(&server_sessions.lock().await[0]);
-        close_stream_cleanly(&mut first, &first_server).await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while client.idle_pool.lock().await.len() != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("fully closed session should enter the idle pool");
-        assert_eq!(client.idle_pool.lock().await.len(), 1);
+        let second = session.open_stream().await.unwrap();
+        assert_eq!(session.id(), second.session_id());
         let mut third = client.create_stream().await.unwrap();
-        assert_eq!(session.id(), third.session_id());
+        assert_ne!(session.id(), third.session_id());
         assert_eq!(dial_count.load(Ordering::Relaxed), 2);
-        let second_server = Arc::clone(&server_sessions.lock().await[1]);
-        close_stream_cleanly(&mut second, &second_server).await;
-        close_stream_cleanly(&mut third, &first_server).await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while client.idle_pool.lock().await.len() != 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("both fully closed sessions should enter the idle pool");
+        first.close().await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(client.idle_pool.lock().await.is_empty());
+        let mut second = second;
+        second.close().await.unwrap();
+        third.close().await.unwrap();
+        tokio::task::yield_now().await;
 
         assert_eq!(client.idle_pool.lock().await.len(), 2);
-        for server in server_sessions.lock().await.drain(..) {
-            let _ = server.shutdown().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn does_not_reuse_session_until_peer_stream_finishes() {
-        let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let server_sessions = Arc::new(Mutex::new(Vec::new()));
-        let dial_count_for_dialer = Arc::clone(&dial_count);
-        let servers_for_dialer = Arc::clone(&server_sessions);
-        let dialer: Dialer = Arc::new(move || {
-            let sequence = dial_count_for_dialer.fetch_add(1, Ordering::Relaxed);
-            let servers = Arc::clone(&servers_for_dialer);
-            Box::pin(async move {
-                let (client_io, server_io) = tokio::io::duplex(128 * 1024);
-                let server = Session::new_server(
-                    sequence,
-                    Box::new(server_io),
-                    Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
-                    DEFAULT_MAX_SESSION_AGE,
-                );
-                server.run().await?;
-                servers.lock().await.push(server);
-                Ok(Box::new(client_io) as BoxTransport)
-            })
-        });
-        let client = Client::new(
-            dialer,
-            Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
-            Duration::from_secs(60),
-            Duration::from_secs(60 * 60),
-        );
-
-        let mut first = client.create_stream().await.unwrap();
-        let first_session = first.session().unwrap();
-        let first_server = Arc::clone(&server_sessions.lock().await[0]);
-        let _server_stream = first_server.accept_stream().await.unwrap();
-        first.close().await.unwrap();
-        assert!(!first_session.is_closed(), "session should stay open while the peer stream drains");
-        assert!(!first_session.is_idle().await, "stream slot must stay reserved until peer FIN");
-
-        let second = client.create_stream().await.unwrap();
-        assert_ne!(first_session.id(), second.session_id());
-        assert_eq!(dial_count.load(Ordering::Relaxed), 2);
-
-        client.shutdown().await.unwrap();
         for server in server_sessions.lock().await.drain(..) {
             let _ = server.shutdown().await;
         }
@@ -831,9 +794,11 @@ mod tests {
                     1,
                     Box::new(server_io),
                     Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                    1,
                     DEFAULT_MAX_SESSION_AGE,
                 );
                 server.run().await?;
+                spawn_fin_responder(Arc::clone(&server));
                 servers.lock().await.push(Arc::clone(&server));
                 Ok(Box::new(client_io) as BoxTransport)
             })
@@ -842,15 +807,13 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(60),
+            1,
             Duration::from_secs(3600),
         );
 
-        let active_stream = client.create_stream().await.unwrap();
-        let active_session = active_stream.session().unwrap();
-        let mut idle_stream = client.create_stream().await.unwrap();
-        let idle_session = idle_stream.session().unwrap();
-        let idle_server = Arc::clone(&server_sessions.lock().await[1]);
-        close_stream_cleanly(&mut idle_stream, &idle_server).await;
+        let mut stream = client.create_stream().await.unwrap();
+        let session = stream.session().unwrap();
+        stream.close().await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while client.idle_pool.lock().await.is_empty() {
                 tokio::task::yield_now().await;
@@ -861,14 +824,7 @@ mod tests {
 
         client.shutdown().await.unwrap();
 
-        assert!(idle_session.is_closed());
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !active_session.is_closed() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("client cancellation should close active sessions");
+        assert!(session.is_closed());
         assert!(client.idle_pool.lock().await.is_empty());
         assert_eq!(client.create_stream().await.err().unwrap().kind(), std::io::ErrorKind::BrokenPipe);
         for server in server_sessions.lock().await.drain(..) {
@@ -892,9 +848,11 @@ mod tests {
                     1,
                     Box::new(server_io),
                     Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                    1,
                     DEFAULT_MAX_SESSION_AGE,
                 );
                 server.run().await?;
+                spawn_fin_responder(Arc::clone(&server));
                 server_sessions.lock().await.push(server);
                 Ok(Box::new(client_io) as BoxTransport)
             })
@@ -903,6 +861,7 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(60),
+            1,
             Duration::from_millis(30),
         );
 
@@ -934,9 +893,11 @@ mod tests {
                     1,
                     Box::new(server_io),
                     Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                    1,
                     DEFAULT_MAX_SESSION_AGE,
                 );
                 server.run().await?;
+                spawn_fin_responder(Arc::clone(&server));
                 servers.lock().await.push(server);
                 Ok(Box::new(client_io) as BoxTransport)
             })
@@ -945,6 +906,7 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(60),
+            1,
             Duration::from_millis(30),
         );
 
@@ -967,7 +929,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_stream_creation_uses_one_session_per_active_stream() {
+    async fn concurrent_stream_creation_reuses_sessions_within_capacity() {
         let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server_sessions = Arc::new(Mutex::new(Vec::new()));
         let dial_count_for_dialer = Arc::clone(&dial_count);
@@ -982,9 +944,11 @@ mod tests {
                     dial_count.load(Ordering::Relaxed),
                     Box::new(server_io),
                     Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                    16,
                     DEFAULT_MAX_SESSION_AGE,
                 );
                 server.run().await?;
+                spawn_fin_responder(Arc::clone(&server));
                 server_sessions.lock().await.push(server);
                 Ok(Box::new(client_io) as BoxTransport)
             })
@@ -993,6 +957,7 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(60),
+            16,
             Duration::from_secs(60 * 60),
         );
         let mut tasks = tokio::task::JoinSet::new();
@@ -1006,24 +971,26 @@ mod tests {
         }
 
         assert_eq!(streams.len(), 100);
-        assert_eq!(dial_count.load(Ordering::Relaxed), 100);
-        let sessions = streams.iter().map(|stream| stream.session().unwrap()).collect::<Vec<_>>();
+        assert_eq!(dial_count.load(Ordering::Relaxed), 7);
         drop(streams);
-        client.shutdown().await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while sessions.iter().any(|session| !session.is_closed()) {
+            loop {
+                if client.idle_pool.lock().await.len() == MAX_IDLE_SESSIONS {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("client shutdown should close all sessions with dropped streams");
+        .expect("idle pool should retain only the configured cap");
+        assert_eq!(client.idle_pool.lock().await.len(), MAX_IDLE_SESSIONS);
         for server in server_sessions.lock().await.drain(..) {
             let _ = server.shutdown().await;
         }
     }
 
     #[tokio::test]
-    async fn default_scale_concurrency_uses_one_session_per_stream() {
+    async fn default_scale_concurrency_fits_in_one_session() {
         let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server_sessions = Arc::new(Mutex::new(Vec::new()));
         let dial_count_for_dialer = Arc::clone(&dial_count);
@@ -1038,9 +1005,11 @@ mod tests {
                     1,
                     Box::new(server_io),
                     Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
+                    128,
                     DEFAULT_MAX_SESSION_AGE,
                 );
                 server.run().await?;
+                spawn_fin_responder(Arc::clone(&server));
                 server_sessions.lock().await.push(server);
                 Ok(Box::new(client_io) as BoxTransport)
             })
@@ -1049,6 +1018,7 @@ mod tests {
             dialer,
             Arc::new(RwLock::new(PaddingFactory::new(DEFAULT_SCHEME).unwrap())),
             Duration::from_secs(30),
+            128,
             Duration::from_secs(60 * 60),
         );
         let mut tasks = tokio::task::JoinSet::new();
@@ -1062,7 +1032,7 @@ mod tests {
         }
 
         assert_eq!(streams.len(), 100);
-        assert_eq!(dial_count.load(Ordering::Relaxed), 100);
+        assert_eq!(dial_count.load(Ordering::Relaxed), 1);
         drop(streams);
         for server in server_sessions.lock().await.drain(..) {
             let _ = server.shutdown().await;

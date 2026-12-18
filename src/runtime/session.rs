@@ -66,6 +66,7 @@ struct WriteCompletion {
 
 /// Represents an status of a logical stream within a session.
 pub(crate) struct StreamState {
+    pub(crate) writer: Arc<Mutex<tokio::io::DuplexStream>>,
     push_sender: mpsc::Sender<PushMessage>,
     push_slots: Arc<tokio::sync::Semaphore>,
     /// Indicates whether the local side has sent a FIN for this stream.
@@ -87,6 +88,8 @@ impl StreamState {
     pub(crate) fn new(writer: tokio::io::DuplexStream, stream_id: u32, session: Weak<Session>) -> Self {
         let push_slots = Arc::new(tokio::sync::Semaphore::new(INBOUND_PUSH_QUEUE_BYTES));
         let (push_sender, push_receiver) = mpsc::channel(INBOUND_PUSH_QUEUE_MESSAGES + 1);
+        let writer = Arc::new(Mutex::new(writer));
+        let task_writer = Arc::clone(&writer);
         let close_token = CancellationToken::new();
         let task_close_token = close_token.clone();
         let session_id = session.upgrade().map(|s| s.id()).unwrap_or_default();
@@ -96,9 +99,10 @@ impl StreamState {
             session,
             task_close_token,
             push_receiver,
-            writer,
+            task_writer,
         ));
         Self {
+            writer,
             push_sender,
             push_slots,
             local_fin: false,
@@ -114,7 +118,7 @@ impl StreamState {
         session: Weak<Session>,
         task_close_token: CancellationToken,
         mut push_receiver: mpsc::Receiver<PushMessage>,
-        mut task_writer: tokio::io::DuplexStream,
+        task_writer: Arc<Mutex<tokio::io::DuplexStream>>,
     ) {
         let result = loop {
             let message = tokio::select! {
@@ -131,14 +135,14 @@ impl StreamState {
             let (data, _permit) = match message {
                 PushMessage::Data(data, permit) => (data, permit),
                 PushMessage::Fin => {
-                    let _ = task_writer.shutdown().await;
+                    let _ = task_writer.lock().await.shutdown().await;
                     if let Some(session) = session.upgrade() {
                         session.on_stream_read_closed(stream_id).await;
                     }
                     break Ok(());
                 }
             };
-            let write_fut = task_writer.write_all(&data);
+            let write_fut = async { task_writer.lock().await.write_all(&data).await };
             tokio::pin!(write_fut);
             let result = if task_close_token.is_cancelled() {
                 match tokio::time::timeout(STREAM_CLOSE_TIMEOUT, &mut write_fut).await {
@@ -177,11 +181,13 @@ pub struct Session {
     session_id: usize,
     created_at: std::time::Instant,
     max_age: Duration,
+    max_streams: usize,
     control_sender: mpsc::Sender<WriteRequest>,
     data_sender: mpsc::Sender<WriteRequest>,
-    streams: Mutex<Option<(u32, StreamState)>>,
+    streams: Mutex<HashMap<u32, StreamState>>,
     /// Indicates whether the session has been closed.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    poolable: std::sync::atomic::AtomicBool,
     is_client: bool,
     peer_session_id: std::sync::RwLock<Option<usize>>,
     peer_version: std::sync::atomic::AtomicU8,
@@ -197,15 +203,25 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new_client(session_id: usize, transport: BoxTransport, padding: Arc<RwLock<PaddingFactory>>, max_age: Duration) -> Arc<Self> {
-        let cancel_token = CancellationToken::new();
-        Arc::new(Self::new(session_id, transport, padding, true, max_age, cancel_token, None))
+    pub fn new_client(
+        session_id: usize,
+        transport: BoxTransport,
+        padding: Arc<RwLock<PaddingFactory>>,
+        max_streams: usize,
+        max_age: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(session_id, transport, padding, true, max_streams, max_age, None))
     }
 
-    pub fn new_server(session_id: usize, transport: BoxTransport, padding: Arc<RwLock<PaddingFactory>>, max_age: Duration) -> Arc<Self> {
-        let incoming = Some(mpsc::channel(1));
-        let cancel_token = CancellationToken::new();
-        Arc::new(Self::new(session_id, transport, padding, false, max_age, cancel_token, incoming))
+    pub fn new_server(
+        session_id: usize,
+        transport: BoxTransport,
+        padding: Arc<RwLock<PaddingFactory>>,
+        max_streams: usize,
+        max_age: Duration,
+    ) -> Arc<Self> {
+        let incoming = Some(mpsc::channel(32));
+        Arc::new(Self::new(session_id, transport, padding, false, max_streams, max_age, incoming))
     }
 
     fn new(
@@ -213,8 +229,8 @@ impl Session {
         transport: BoxTransport,
         padding: Arc<RwLock<PaddingFactory>>,
         is_client: bool,
+        max_streams: usize,
         max_age: Duration,
-        close_token: CancellationToken,
         incoming: Option<(mpsc::Sender<Stream>, mpsc::Receiver<Stream>)>,
     ) -> Self {
         let side = if is_client { "client" } else { "server" };
@@ -222,6 +238,7 @@ impl Session {
         log::trace!("{mn} -- Session {session_id} peer=None creating {side} session");
         let (reader, writer) = tokio::io::split(transport);
         let incoming_sender = incoming.as_ref().map(|(sender, _)| sender.clone());
+        let close_token = CancellationToken::new();
         let writer_close_token = close_token.clone();
         let packet_counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let writer_packet_counter = Arc::clone(&packet_counter);
@@ -247,10 +264,12 @@ impl Session {
             session_id,
             created_at: std::time::Instant::now(),
             max_age,
+            max_streams: max_streams.max(1),
             control_sender,
             data_sender,
-            streams: Mutex::new(None),
+            streams: Mutex::new(HashMap::new()),
             closed,
+            poolable: std::sync::atomic::AtomicBool::new(true),
             is_client,
             peer_session_id: std::sync::RwLock::new(None),
             peer_version: std::sync::atomic::AtomicU8::new(0),
@@ -340,20 +359,6 @@ impl Session {
             };
             let failed = completion.result.is_err();
             let mn = method_name_unstable!();
-            if request.heartbeat_session_id.is_none()
-                && request.heartbeat_response_session_id.is_none()
-                && let Some(error) = completion.result.as_ref().err()
-            {
-                log::warn!(
-                    "{mn} -- Session {} peer={:?} transport writer failed: enqueue_wait={:?} queue_depth={} queue_wait={:?} transport_write={:?} error={error}",
-                    request.local_session_id,
-                    request.peer_session_id,
-                    completion.timings.enqueue_wait,
-                    completion.timings.queue_depth_at_enqueue,
-                    completion.timings.queue_wait,
-                    completion.timings.write_duration,
-                );
-            }
             if let Some(session_id) = request.heartbeat_session_id {
                 if let Some(error) = completion.result.as_ref().err() {
                     log::warn!(
@@ -415,10 +420,6 @@ impl Session {
         self.session_id
     }
 
-    pub(crate) fn close_signal(&self) -> CancellationToken {
-        self.close_token.clone()
-    }
-
     pub fn peer_session_id(&self) -> Option<usize> {
         *self.peer_session_id.read().unwrap_or_else(|error| error.into_inner())
     }
@@ -431,8 +432,13 @@ impl Session {
         !self.max_age.is_zero() && self.created_at.elapsed() >= self.max_age
     }
 
+    #[inline]
+    pub async fn has_stream_capacity(&self) -> bool {
+        self.poolable.load(std::sync::atomic::Ordering::Acquire) && self.streams.lock().await.len() < self.max_streams
+    }
+
     pub(crate) async fn is_idle(&self) -> bool {
-        self.streams.lock().await.is_none()
+        self.streams.lock().await.is_empty()
     }
 
     pub async fn set_idle_sender(&self, sender: mpsc::UnboundedSender<Arc<Session>>) {
@@ -454,15 +460,9 @@ impl Session {
             self.write_control(frame).await?;
         }
 
-        let reader = self
-            .reader
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "session reader already taken"))?;
         let session = Arc::clone(self);
         let session_id = self.id();
-        tokio::spawn(Self::do_main_loop_task(session, session_id, reader));
+        tokio::spawn(Self::do_main_loop_task(session, session_id));
         if self.is_client {
             let session = Arc::downgrade(self);
             let close_token = self.close_token.clone();
@@ -477,9 +477,9 @@ impl Session {
         Ok(())
     }
 
-    async fn do_main_loop_task(session: Arc<Session>, session_id: usize, reader: tokio::io::ReadHalf<BoxTransport>) {
+    async fn do_main_loop_task(session: Arc<Session>, session_id: usize) {
         let mn = method_name_unstable!();
-        let result = Arc::clone(&session).receive_loop(reader).await;
+        let result = Arc::clone(&session).receive_loop().await;
         let peer_session_id = session.peer_session_id();
         match result {
             Ok(()) => log::debug!("{mn} -- Session {session_id} peer={peer_session_id:?} receive loop stopped",),
@@ -507,7 +507,7 @@ impl Session {
                 continue;
             }
 
-            let len = usize::from(session.streams.lock().await.is_some());
+            let len = session.streams.lock().await.len();
             log::trace!("{mn} -- Session {session_id} peer={peer_session_id:?} sending heartbeat, total {len} streams");
 
             let response = session.heart_response.notified();
@@ -612,25 +612,32 @@ impl Session {
         if self.is_closed() {
             return Err(Error::new(BrokenPipe, format!("session {session_id} closed")));
         }
+        if !self.poolable.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::new(BrokenPipe, format!("session {session_id} is retiring")));
+        }
         let id = allocate_stream_id(&NEXT_STREAM_ID);
         let (local, remote) = tokio::io::duplex(64 * 1024);
 
         {
-            let mut active_stream = self.streams.lock().await;
+            let mut streams = self.streams.lock().await;
             // Re-check under the streams lock so we cannot insert after shutdown drained.
             if self.is_closed() {
                 return Err(Error::new(BrokenPipe, format!("session {session_id} closed")));
             }
+            if !self.poolable.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error::new(BrokenPipe, format!("session {session_id} is retiring")));
+            }
             if self.is_expired() {
                 return Err(Error::new(TimedOut, format!("session {session_id} reached its maximum age")));
             }
-            if active_stream.is_some() {
+            if streams.len() >= self.max_streams {
                 return Err(Error::new(WouldBlock, format!("session {session_id} stream limit reached")));
             }
-            *active_stream = Some((id, StreamState::new(remote, id, Arc::downgrade(self))));
+            streams.insert(id, StreamState::new(remote, id, Arc::downgrade(self)));
             let mn = method_name_unstable!();
+            let l = streams.len();
             let psid = self.peer_session_id();
-            log::debug!("{mn} -- Session {session_id} peer={psid:?} reserved stream {id}");
+            log::debug!("{mn} -- Session {session_id} peer={psid:?} reserved stream {id}, total streams: {l}");
         }
         Ok(Stream::new(id, Arc::downgrade(self), local))
     }
@@ -640,10 +647,12 @@ impl Session {
         let session_id = self.id();
         let stream_id = stream.id();
         if let Err(error) = self.enqueue_frame(Frame::new(Command::Syn, stream_id), true).await {
+            self.poolable.store(false, std::sync::atomic::Ordering::Release);
             self.remove_stream_by_id(stream_id).await;
             return Err(error);
         }
         if self.is_closed() {
+            self.poolable.store(false, std::sync::atomic::Ordering::Release);
             self.remove_stream_by_id(stream_id).await;
             return Err(Error::new(BrokenPipe, format!("session {session_id} closed")));
         }
@@ -657,12 +666,7 @@ impl Session {
         frame.data.extend_from_slice(data);
         let bytes = frame.encode()?;
 
-        let can_write = self
-            .streams
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|(active_id, stream)| *active_id == stream_id && !stream.local_fin);
+        let can_write = self.streams.lock().await.get(&stream_id).is_some_and(|stream| !stream.local_fin);
         if !can_write {
             return Err(Error::new(BrokenPipe, format!("stream {stream_id} closed")));
         }
@@ -673,13 +677,10 @@ impl Session {
     pub(crate) async fn send_fin_by_id(self: &Arc<Self>, stream_id: u32) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind::BrokenPipe};
         let remote_fin = {
-            let mut active = self.streams.lock().await;
-            let Some((active_id, stream)) = active.as_mut() else {
-                return Err(Error::new(BrokenPipe, format!("stream {stream_id} closed")));
-            };
-            if *active_id != stream_id {
-                return Err(Error::new(BrokenPipe, format!("stream {stream_id} closed")));
-            }
+            let mut streams = self.streams.lock().await;
+            let stream = streams
+                .get_mut(&stream_id)
+                .ok_or_else(|| Error::new(BrokenPipe, format!("stream {stream_id} closed")))?;
             if stream.local_fin {
                 return Ok(());
             }
@@ -715,7 +716,8 @@ impl Session {
         self.closed.store(true, std::sync::atomic::Ordering::Release);
         self.close_token.cancel();
         self.reader.lock().await.take();
-        if let Some((_, entry)) = self.streams.lock().await.take() {
+        let streams = self.streams.lock().await.drain().map(|(_, entry)| entry).collect::<Vec<_>>();
+        for entry in streams {
             entry.close_token.cancel();
         }
         Ok(())
@@ -842,13 +844,19 @@ impl Session {
         }
     }
 
-    async fn receive_loop(self: Arc<Self>, mut reader: tokio::io::ReadHalf<BoxTransport>) -> std::io::Result<()> {
+    async fn receive_loop(self: Arc<Self>) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind::InvalidData};
         let session_id = self.id();
         let mn = method_name_unstable!();
         loop {
             let result = tokio::select! {
-                result = Frame::read_from_or_eof(&mut reader) => result,
+                result = async {
+                    let mut reader = self.reader.lock().await;
+                    match reader.as_mut() {
+                        Some(reader) => Frame::read_from_or_eof(reader).await,
+                        None => Ok(None),
+                    }
+                } => result,
                 _ = self.close_token.cancelled() => break Ok(()),
             };
             let psid = self.peer_session_id();
@@ -876,28 +884,48 @@ impl Session {
             }
             match frame.command {
                 Command::Push => {
-                    let stream = self.streams.lock().await.as_ref().and_then(|(active_id, entry)| {
-                        (*active_id == stream_id).then(|| (entry.push_sender.clone(), Arc::clone(&entry.push_slots)))
-                    });
+                    let stream = self
+                        .streams
+                        .lock()
+                        .await
+                        .get(&stream_id)
+                        .map(|entry| (entry.push_sender.clone(), Arc::clone(&entry.push_slots)));
                     if let Some((push_sender, push_slots)) = stream {
-                        let psid = self.peer_session_id();
-                        match push_slots.try_acquire_many_owned(frame.data.len() as u32) {
-                            Ok(permit) => {
-                                if let Err(error) = push_sender.try_send(PushMessage::Data(frame.data, permit)) {
-                                    log::debug!(
-                                        "{mn} -- Session {session_id} peer={psid:?} stream {stream_id} push worker closed: {error}"
-                                    );
+                        // Keep both the byte budget and channel bounded. If the consumer
+                        // is temporarily behind, stop reading the shared transport so TCP
+                        // backpressure can slow the peer instead of truncating this stream.
+                        // This intentionally applies session-wide while saturated, delaying
+                        // other streams and heartbeat/control frames too. The byte/message
+                        // bounds remain in force, frame order is preserved, and session
+                        // shutdown can still cancel the wait.
+                        let permit = tokio::select! {
+                            biased;
+                            _ = self.close_token.cancelled() => break Ok(()),
+                            result = push_slots.acquire_many_owned(frame.data.len() as u32) => match result {
+                                Ok(permit) => permit,
+                                Err(_) => {
                                     if !self.is_closed() {
-                                        self.queue_control(Frame::new(Command::Fin, stream_id))?;
-                                        self.remove_stream_by_id(stream_id).await;
+                                        let psid = self.peer_session_id();
+                                        log::debug!("{mn} -- Session {session_id} peer={psid:?} stream {stream_id} push queue closed");
                                     }
+                                    continue;
                                 }
-                            }
-                            Err(_) => {
-                                log::warn!(
-                                    "{mn} -- Session {session_id} peer={psid:?} stream {stream_id} inbound PUSH limit reached; closing stream"
-                                );
-                                self.queue_control(Frame::new(Command::Fin, stream_id))?;
+                            },
+                        };
+                        let message = PushMessage::Data(frame.data, permit);
+                        let send_result = tokio::select! {
+                            biased;
+                            _ = self.close_token.cancelled() => break Ok(()),
+                            result = push_sender.send(message) => result,
+                        };
+                        if let Err(error) = send_result {
+                            let psid = self.peer_session_id();
+                            log::debug!("{mn} -- Session {session_id} peer={psid:?} stream {stream_id} push worker closed: {error}");
+                            if !self.is_closed() {
+                                if self.is_client {
+                                    self.poolable.store(false, std::sync::atomic::Ordering::Release);
+                                }
+                                self.enqueue_fin(stream_id).await?;
                                 self.remove_stream_by_id(stream_id).await;
                             }
                         }
@@ -916,8 +944,9 @@ impl Session {
                         );
                         if self.is_client {
                             let _ = self.shutdown().await;
+                        } else {
+                            self.remove_stream_by_id(stream_id).await;
                         }
-                        self.remove_stream_by_id(stream_id).await;
                     }
                     // TODO: Handle additional SynAck logic if necessary
                 }
@@ -1000,9 +1029,9 @@ impl Session {
 
     async fn on_receive_fin_cmd(self: &Arc<Self>, stream_id: u32) -> std::io::Result<()> {
         let push_sender = {
-            let mut active = self.streams.lock().await;
-            match active.as_mut() {
-                Some((active_id, stream)) if *active_id == stream_id && !stream.remote_fin => {
+            let mut streams = self.streams.lock().await;
+            match streams.get_mut(&stream_id) {
+                Some(stream) if !stream.remote_fin => {
                     stream.remote_fin = true;
                     Some(stream.push_sender.clone())
                 }
@@ -1014,12 +1043,7 @@ impl Session {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) => self.on_stream_read_closed(stream_id).await,
                 Err(mpsc::error::TrySendError::Full(message)) => {
-                    let close_token = self
-                        .streams
-                        .lock()
-                        .await
-                        .as_ref()
-                        .and_then(|(active_id, stream)| (*active_id == stream_id).then(|| stream.close_token.clone()));
+                    let close_token = self.streams.lock().await.get(&stream_id).map(|stream| stream.close_token.clone());
                     let session = Arc::downgrade(self);
                     tokio::spawn(async move {
                         if let Some(close_token) = close_token {
@@ -1042,9 +1066,7 @@ impl Session {
     }
 
     async fn on_stream_read_closed(self: &Arc<Self>, stream_id: u32) {
-        if let Some((active_id, stream)) = self.streams.lock().await.as_mut()
-            && *active_id == stream_id
-        {
+        if let Some(stream) = self.streams.lock().await.get_mut(&stream_id) {
             stream.read_closed = true;
         }
         self.finish_stream_if_closed(stream_id).await;
@@ -1055,8 +1077,8 @@ impl Session {
             .streams
             .lock()
             .await
-            .as_ref()
-            .is_some_and(|(active_id, stream)| *active_id == stream_id && stream.local_fin && stream.remote_fin && stream.read_closed);
+            .get(&stream_id)
+            .is_some_and(|stream| stream.local_fin && stream.remote_fin && stream.read_closed);
         if should_finish {
             self.remove_stream_by_id(stream_id).await;
         }
@@ -1067,9 +1089,13 @@ impl Session {
             self.remove_stream_by_id(stream_id).await;
             return;
         }
-        if !fin_sent || self.is_expired() {
+        if !fin_sent {
+            self.poolable.store(false, std::sync::atomic::Ordering::Release);
             let _ = self.shutdown().await;
             return;
+        }
+        if self.is_expired() {
+            self.poolable.store(false, std::sync::atomic::Ordering::Release);
         }
 
         let session = Arc::downgrade(self);
@@ -1078,18 +1104,14 @@ impl Session {
             let Some(session) = session.upgrade() else {
                 return;
             };
-            let still_active = session
-                .streams
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|(active_id, _)| *active_id == stream_id);
+            let still_active = session.streams.lock().await.contains_key(&stream_id);
             if still_active {
                 let mn = method_name_unstable!();
                 let peer = session.peer_session_id();
                 let id = session.id();
-                log::warn!("{mn} -- Session {id} peer={peer:?} stream {stream_id} close handshake timed out; closing session");
-                let _ = session.shutdown().await;
+                log::warn!("{mn} -- Session {id} peer={peer:?} stream {stream_id} close handshake timed out; retiring stream");
+                session.poolable.store(false, std::sync::atomic::Ordering::Release);
+                session.remove_stream_by_id(stream_id).await;
             }
         });
     }
@@ -1097,9 +1119,9 @@ impl Session {
     async fn helper_drop_stream_by_id(self: &Arc<Self>, stream_id: u32) {
         let session_id = self.id();
         let should_send_fin = {
-            let mut active = self.streams.lock().await;
-            match active.as_mut() {
-                Some((active_id, stream)) if *active_id == stream_id && !stream.local_fin => {
+            let mut streams = self.streams.lock().await;
+            match streams.get_mut(&stream_id) {
+                Some(stream) if !stream.local_fin => {
                     stream.local_fin = true;
                     true
                 }
@@ -1127,23 +1149,19 @@ impl Session {
         let session_id = self.id();
         let psid = self.peer_session_id();
         let became_idle = {
-            let mut active = self.streams.lock().await;
-            let removed = if active.as_ref().is_some_and(|(active_id, _)| *active_id == stream_id) {
-                active.take()
-            } else {
-                None
-            };
-            let Some((_, entry)) = removed else {
-                return;
-            };
-            entry.close_token.cancel();
-            log::trace!("{mn} -- Session {session_id} peer={psid:?} removed stream {stream_id}");
-            active.is_none()
+            let mut streams = self.streams.lock().await;
+            if let Some(entry) = streams.remove(&stream_id) {
+                drop(entry.writer);
+                entry.close_token.cancel();
+                let l = streams.len();
+                log::trace!("{mn} -- Session {session_id} peer={psid:?} removed stream {stream_id}, remaining streams: {l}");
+            }
+            streams.is_empty()
         };
 
         if became_idle {
-            if self.is_expired() {
-                log::debug!("{mn} -- Session {session_id} peer={psid:?} expired session drained; shutting it down");
+            if self.is_expired() || !self.poolable.load(std::sync::atomic::Ordering::Acquire) {
+                log::debug!("{mn} -- Session {session_id} peer={psid:?} expired or non-reusable session drained; shutting it down");
                 let _ = self.shutdown().await;
                 return;
             }
@@ -1171,20 +1189,21 @@ impl Session {
         let (local, remote) = tokio::io::duplex(64 * 1024);
         let rejection = {
             let mut rejection = None;
-            let mut active = self.streams.lock().await;
-            if active.as_ref().is_some_and(|(active_id, _)| *active_id == stream_id) {
+            let mut streams = self.streams.lock().await;
+            if streams.contains_key(&stream_id) {
                 return Ok(());
             }
             if self.is_expired() {
                 rejection = Some("session reached its maximum age");
-            } else if active.is_some() {
+            } else if streams.len() >= self.max_streams {
                 rejection = Some("session stream limit reached");
             } else {
-                *active = Some((stream_id, StreamState::new(remote, stream_id, Arc::downgrade(self))));
+                streams.insert(stream_id, StreamState::new(remote, stream_id, Arc::downgrade(self)));
                 let mn = method_name_unstable!();
+                let l = streams.len();
                 let id = self.id();
                 let psid = self.peer_session_id();
-                log::debug!("{mn} -- Session {id} peer={psid:?} accepted stream {stream_id}");
+                log::debug!("{mn} -- Session {id} peer={psid:?} accepted new stream {stream_id}, total streams: {l}");
             }
             rejection
         };
@@ -1545,6 +1564,7 @@ pub(crate) mod tests {
             1,
             transport,
             Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap())),
+            1,
             DEFAULT_MAX_SESSION_AGE,
         );
         session.run().await.unwrap();
@@ -1582,9 +1602,59 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn server_fin_does_not_overtake_queued_data_frames() {
+        let (transport, mut peer, gate) = gated_transport();
+        let session = Session::new_server(
+            1,
+            transport,
+            Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap())),
+            1,
+            DEFAULT_MAX_SESSION_AGE,
+        );
+
+        let mut first_data = Frame::new(Command::Push, 1);
+        first_data.data = b"first".to_vec();
+        gate.block();
+        let first_session = Arc::clone(&session);
+        let first_write = tokio::spawn(async move { first_session.enqueue_bytes(first_data.encode().unwrap(), false).await });
+        gate.wait_pending().await;
+
+        let mut second_data = Frame::new(Command::Push, 1);
+        second_data.data = b"second".to_vec();
+        let second_session = Arc::clone(&session);
+        let second_write = tokio::spawn(async move { second_session.enqueue_bytes(second_data.encode().unwrap(), false).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while session.data_sender.capacity() != 63 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second data frame should be queued behind the blocked write");
+
+        let fin_session = Arc::clone(&session);
+        let fin_write = tokio::spawn(async move { fin_session.enqueue_fin(1).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while session.data_sender.capacity() != 62 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("FIN should be queued behind the second data frame");
+
+        gate.release();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().data, b"first");
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().data, b"second");
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Fin);
+        first_write.await.unwrap().unwrap();
+        second_write.await.unwrap().unwrap();
+        fin_write.await.unwrap().unwrap();
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn blocked_heart_response_does_not_block_inbound_data() {
         let (transport, mut peer, gate) = gated_transport();
-        let session = Session::new_client(1, transport, padding(), DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, transport, padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let stream = session.open_stream().await.unwrap();
         gate.block();
@@ -1610,7 +1680,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn shutdown_interrupts_blocked_writer_and_releases_transport() {
         let (transport, _peer, gate) = gated_transport();
-        let session = Session::new_client(1, transport, padding(), DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, transport, padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let stream = session.open_stream().await.unwrap();
         gate.block();
@@ -1631,7 +1701,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn blocked_writer_times_out_and_closes_session() {
         let (transport, _peer, gate) = gated_transport();
-        let session = Session::new_client(1, transport, padding(), DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, transport, padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let stream = session.open_stream().await.unwrap();
         gate.block();
@@ -1646,7 +1716,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn unanswered_v2_heartbeat_closes_silent_session() {
         let (transport, _peer, _gate) = gated_transport();
-        let session = Session::new_client(1, transport, padding(), DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, transport, padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let _stream = session.open_stream().await.unwrap();
         session.peer_version.store(2, std::sync::atomic::Ordering::Release);
@@ -1662,7 +1732,7 @@ pub(crate) mod tests {
     async fn heartbeat_response_timeout_starts_after_frame_is_written() {
         let (transport, mut peer, gate) = gated_transport();
         let padding = Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap()));
-        let session = Session::new_client(1, transport, padding, DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, transport, padding, 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let _stream = session.open_stream().await.unwrap();
         assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
@@ -1692,7 +1762,7 @@ pub(crate) mod tests {
     async fn v1_session_does_not_send_proactive_heartbeats() {
         let (local, mut peer) = tokio::io::duplex(128 * 1024);
         let padding = Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap()));
-        let session = Session::new_client(1, Box::new(local), padding, DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, Box::new(local), padding, 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let _stream = session.open_stream().await.unwrap();
         assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
@@ -1710,8 +1780,8 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn heartbeats_keep_healthy_v2_session_open() {
         let (local, peer) = tokio::io::duplex(128 * 1024);
-        let client = Session::new_client(1, Box::new(local), padding(), DEFAULT_MAX_SESSION_AGE);
-        let server = Session::new_server(2, Box::new(peer), padding(), DEFAULT_MAX_SESSION_AGE);
+        let client = Session::new_client(1, Box::new(local), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(2, Box::new(peer), padding(), 1, DEFAULT_MAX_SESSION_AGE);
         client.run().await.unwrap();
         server.run().await.unwrap();
         let _stream = client.open_stream().await.unwrap();
@@ -1766,38 +1836,35 @@ pub(crate) mod tests {
                     acceptor.accept(tcp).await.unwrap()
                 }
             );
-            let client = Session::new_client(1, Box::new(client_io), padding(), DEFAULT_MAX_SESSION_AGE);
-            let server = Session::new_server(2, Box::new(server_io), padding(), DEFAULT_MAX_SESSION_AGE);
+            let client = Session::new_client(1, Box::new(client_io), padding(), 10, DEFAULT_MAX_SESSION_AGE);
+            let server = Session::new_server(2, Box::new(server_io), padding(), 10, DEFAULT_MAX_SESSION_AGE);
             client.run().await.unwrap();
             server.run().await.unwrap();
 
             let mut transfers = JoinSet::new();
-            let local = Arc::new(client.open_stream().await.unwrap());
-            let remote = Arc::new(server.accept_stream().await.unwrap());
-            for endpoint in [local, remote] {
-                let writer = Arc::clone(&endpoint);
-                transfers.spawn(async move {
-                    let data = vec![0xa5; 16 * 1024];
-                    for _chunk in 0..256 {
-                        assert_eq!(writer.write(&data).await.unwrap(), data.len());
-                        // Keep the burst below the inbound queue limit on slow CI runners.
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                });
-                transfers.spawn(async move {
-                    let mut remaining = 4 * 1024 * 1024;
-                    let mut data = vec![0; 16 * 1024];
-                    while remaining > 0 {
-                        let size = endpoint.read(&mut data).await.unwrap();
-                        assert!(
-                            size > 0 && size <= remaining,
-                            "stream {} read {size} bytes with {remaining} expected",
-                            endpoint.id()
-                        );
-                        assert!(data[..size].iter().all(|byte| *byte == 0xa5));
-                        remaining -= size;
-                    }
-                });
+            for _stream_index in 0..10 {
+                let local = Arc::new(client.open_stream().await.unwrap());
+                let remote = Arc::new(server.accept_stream().await.unwrap());
+                for endpoint in [local, remote] {
+                    let writer = Arc::clone(&endpoint);
+                    transfers.spawn(async move {
+                        let data = vec![0xa5; 16 * 1024];
+                        for _chunk in 0..256 {
+                            assert_eq!(writer.write(&data).await.unwrap(), data.len());
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                    transfers.spawn(async move {
+                        let mut remaining = 4 * 1024 * 1024;
+                        let mut data = vec![0; 16 * 1024];
+                        while remaining > 0 {
+                            let size = endpoint.read(&mut data).await.unwrap();
+                            assert!(size > 0 && size <= remaining);
+                            assert!(data[..size].iter().all(|byte| *byte == 0xa5));
+                            remaining -= size;
+                        }
+                    });
+                }
             }
             for _probe in 0..128 {
                 let response = client.heart_response.notified();
@@ -1837,7 +1904,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn peer_eof_shuts_down_session_without_receive_error() {
         let (session_io, peer_io) = tokio::io::duplex(128 * 1024);
-        let session = Session::new_client(1, Box::new(session_io), padding(), DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, Box::new(session_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
 
         drop(peer_io);
@@ -1853,10 +1920,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn direct_session_api_rejects_new_streams_after_max_age_and_drains_existing_streams() {
-        let (local, _peer) = tokio::io::duplex(128 * 1024);
-        let session = Session::new_client(1, Box::new(local), padding(), Duration::from_millis(30));
+        let (local, mut peer) = tokio::io::duplex(128 * 1024);
+        let session = Session::new_client(1, Box::new(local), padding(), 2, Duration::from_millis(30));
         session.run().await.unwrap();
         let mut existing = session.open_stream().await.unwrap();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         let error = match session.open_stream().await {
@@ -1867,32 +1936,24 @@ pub(crate) mod tests {
         assert!(!session.is_closed(), "existing streams should be allowed to drain");
 
         existing.close().await.unwrap();
+        loop {
+            let frame = Frame::read_from(&mut peer).await.unwrap();
+            if frame.command == Command::Fin {
+                peer.write_all(&Frame::new(Command::Fin, existing.id()).encode().unwrap())
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
         tokio::time::timeout(Duration::from_secs(1), session.close_token.cancelled())
             .await
             .expect("expired session should close after its final stream drains");
     }
 
     #[tokio::test]
-    async fn session_rejects_second_active_stream() {
-        let (local, _peer) = tokio::io::duplex(128 * 1024);
-        let session = Session::new_client(1, Box::new(local), padding(), DEFAULT_MAX_SESSION_AGE);
-        session.run().await.unwrap();
-        let mut stream = session.open_stream().await.unwrap();
-
-        let error = match session.open_stream().await {
-            Ok(_) => panic!("a Session must not multiplex concurrent streams"),
-            Err(error) => error,
-        };
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-
-        stream.close().await.unwrap();
-        session.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn server_rejects_incoming_stream_after_max_age() {
         let (transport, mut peer, _gate) = gated_transport();
-        let session = Session::new_server(1, transport, padding(), Duration::from_millis(1));
+        let session = Session::new_server(1, transport, padding(), 1, Duration::from_millis(1));
         session.received_settings.store(true, std::sync::atomic::Ordering::Release);
         tokio::time::sleep(Duration::from_millis(5)).await;
 
@@ -1910,8 +1971,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn exchanges_settings_syn_data_and_synack() {
         let (client_io, server_io) = tokio::io::duplex(128 * 1024);
-        let client = Session::new_client(11, Box::new(client_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        let server = Session::new_server(22, Box::new(server_io), padding(), DEFAULT_MAX_SESSION_AGE);
+        let client = Session::new_client(11, Box::new(client_io), padding(), 2, DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(22, Box::new(server_io), padding(), 2, DEFAULT_MAX_SESSION_AGE);
         client.run().await.unwrap();
         server.run().await.unwrap();
 
@@ -1947,7 +2008,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn server_settings_returns_local_session_id_to_legacy_client() {
         let (transport, mut peer, _gate) = gated_transport();
-        let server = Session::new_server(22, transport, padding(), DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(22, transport, padding(), 1, DEFAULT_MAX_SESSION_AGE);
         let mut legacy_settings = HashMap::new();
         legacy_settings.insert("v".to_owned(), "2".to_owned());
         legacy_settings.insert("client".to_owned(), "legacy".to_owned());
@@ -1967,8 +2028,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn flushes_syn_without_waiting_for_stream_data() {
         let (client_io, server_io) = tokio::io::duplex(128 * 1024);
-        let client = Session::new_client(1, Box::new(client_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        let server = Session::new_server(1, Box::new(server_io), padding(), DEFAULT_MAX_SESSION_AGE);
+        let client = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(1, Box::new(server_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
         client.run().await.unwrap();
         server.run().await.unwrap();
 
@@ -1985,8 +2046,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn drains_large_push_queue_before_fin_eof() {
         let (client_io, server_io) = tokio::io::duplex(128 * 1024);
-        let client = Session::new_client(1, Box::new(client_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        let server = Session::new_server(1, Box::new(server_io), padding(), DEFAULT_MAX_SESSION_AGE);
+        let client = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(1, Box::new(server_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
         client.run().await.unwrap();
         server.run().await.unwrap();
 
@@ -2023,166 +2084,211 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn slow_inbound_stream_is_closed_without_closing_session() {
-        let (transport, mut peer, _gate) = gated_transport();
-        let padding = Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap()));
-        let session = Session::new_client(1, transport, padding, DEFAULT_MAX_SESSION_AGE);
+    async fn saturated_inbound_push_queue_backpressures_until_consumer_drains() {
+        let (client_io, mut peer) = tokio::io::duplex(256 * 1024);
+        let session = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let stream = session.open_stream().await.unwrap();
         assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
         assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
 
-        let payload = vec![0x5a; crate::MAX_FRAME_DATA_SIZE];
-        for _ in 0..18 {
-            let mut push = Frame::new(Command::Push, stream.id());
-            push.data.clone_from(&payload);
+        let expected = vec![0x6d; 2 * 1024 * 1024];
+        let send_expected = expected.clone();
+        let stream_id = stream.id();
+        let sender = tokio::spawn(async move {
+            for chunk in send_expected.chunks(16 * 1024) {
+                let mut push = Frame::new(Command::Push, stream_id);
+                push.data.extend_from_slice(chunk);
+                peer.write_all(&push.encode().unwrap()).await.unwrap();
+            }
+            peer.write_all(&Frame::new(Command::Fin, stream_id).encode().unwrap())
+                .await
+                .unwrap();
+            peer.write_all(&Frame::new(Command::HeartRequest, 0).encode().unwrap())
+                .await
+                .unwrap();
+            peer
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let streams = session.streams.lock().await;
+                let state = streams
+                    .get(&stream_id)
+                    .expect("temporary queue saturation must not retire the stream");
+                if state.push_slots.available_permits() == 0 {
+                    break;
+                }
+                drop(streams);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the slow consumer should saturate the bounded inbound queue");
+        assert!(session.streams.lock().await.contains_key(&stream_id));
+        assert!(!session.is_closed());
+
+        let mut received = Vec::with_capacity(expected.len());
+        let mut buffer = [0u8; 8192];
+        loop {
+            let size = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer))
+                .await
+                .expect("queued data should resume when the consumer drains")
+                .unwrap();
+            if size == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..size]);
+        }
+        assert_eq!(received, expected);
+
+        let mut peer = sender.await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = Frame::read_from(&mut peer).await.unwrap();
+                if frame.command == Command::HeartResponse {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("control frames should resume after inbound backpressure clears");
+        assert_eq!(response.command, Command::HeartResponse);
+        assert!(!session.is_closed());
+        let _ = session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn local_stream_waits_for_peer_fin_before_removal() {
+        let (client_io, mut peer) = tokio::io::duplex(512 * 1024);
+        let client = Session::new_client(1, Box::new(client_io), padding(), 2, DEFAULT_MAX_SESSION_AGE);
+        client.run().await.unwrap();
+
+        let mut client_stream = client.open_stream().await.unwrap();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
+        let expected = vec![0x3c; 512 * 1024];
+        for chunk in expected.chunks(16 * 1024) {
+            let mut push = Frame::new(Command::Push, client_stream.id());
+            push.data.extend_from_slice(chunk);
             peer.write_all(&push.encode().unwrap()).await.unwrap();
         }
         peer.write_all(&Frame::new(Command::HeartRequest, 0).encode().unwrap())
             .await
             .unwrap();
-
-        let mut received_fin = false;
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(1), Frame::read_from(&mut peer))
-                .await
-                .expect("session should keep processing control frames")
-                .unwrap();
-            if frame.command == Command::Fin && frame.stream_id == stream.id() {
-                received_fin = true;
-            }
+            let frame = Frame::read_from(&mut peer).await.unwrap();
             if frame.command == Command::HeartResponse {
                 break;
             }
         }
 
-        assert!(received_fin, "overloaded stream should be closed with FIN");
-        assert!(!session.is_closed(), "one slow stream should not close the session");
-        assert!(
-            session
-                .streams
-                .lock()
-                .await
-                .as_ref()
-                .is_none_or(|(active_id, _)| *active_id != stream.id())
-        );
-        session.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn shutdown_drains_streams_after_session_closed() {
-        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
-        let client = Session::new_client(1, Box::new(client_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        let server = Session::new_server(1, Box::new(server_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        client.run().await.unwrap();
-        server.run().await.unwrap();
-
-        let client_stream = client.open_stream().await.unwrap();
-        let _server_stream = server.accept_stream().await.unwrap();
-        client.closed.store(true, std::sync::atomic::Ordering::Release);
-        client.shutdown().await.unwrap();
-
-        assert!(client.streams.lock().await.is_none());
-        let mut data = [0u8; 1];
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), client_stream.read(&mut data))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
-
-        let _ = server.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn dropping_stream_releases_session_stream() {
-        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
-        let client = Session::new_client(1, Box::new(client_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        let server = Session::new_server(1, Box::new(server_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        client.run().await.unwrap();
-        server.run().await.unwrap();
-
-        let client_stream = client.open_stream().await.unwrap();
-        client_stream.write(b"x").await.unwrap();
-        let server_stream = server.accept_stream().await.unwrap();
-        drop(client_stream);
-        server_stream.shutdown_write_by_send_fin_to_remote().await.unwrap();
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while client.streams.lock().await.is_some() {
-                tokio::task::yield_now().await;
+        client_stream.close().await.unwrap();
+        assert!(client.streams.lock().await.contains_key(&client_stream.id()));
+        loop {
+            let frame = Frame::read_from(&mut peer).await.unwrap();
+            if frame.command == Command::Fin {
+                assert_eq!(frame.stream_id, client_stream.id());
+                break;
             }
-        })
-        .await
-        .expect("dropped stream should be released");
+        }
+        peer.write_all(&Frame::new(Command::Fin, client_stream.id()).encode().unwrap())
+            .await
+            .unwrap();
 
-        let _ = server.shutdown().await;
+        let mut received = Vec::with_capacity(expected.len());
+        let mut buffer = [0u8; 8192];
+        loop {
+            let size = tokio::time::timeout(Duration::from_secs(5), client_stream.read(&mut buffer))
+                .await
+                .expect("queued stream data should drain after local close")
+                .unwrap();
+            if size == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..size]);
+        }
+
+        assert_eq!(received, expected);
+        assert!(!client.streams.lock().await.contains_key(&client_stream.id()));
         let _ = client.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn open_stream_fails_after_shutdown() {
-        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
-        let client = Session::new_client(1, Box::new(client_io), padding(), DEFAULT_MAX_SESSION_AGE);
-        let server = Session::new_server(1, Box::new(server_io), padding(), DEFAULT_MAX_SESSION_AGE);
+    #[tokio::test(start_paused = true)]
+    async fn missing_peer_fin_retires_client_session_after_timeout() {
+        let (client_io, mut peer) = tokio::io::duplex(128 * 1024);
+        let client = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
         client.run().await.unwrap();
-        server.run().await.unwrap();
+        let mut stream = client.open_stream().await.unwrap();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
 
-        client.shutdown().await.unwrap();
-        let err = client.open_stream().await;
-        assert!(err.is_err());
-        if let Err(err) = &err {
-            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        stream.close().await.unwrap();
+        loop {
+            let frame = Frame::read_from(&mut peer).await.unwrap();
+            if frame.command == Command::Fin {
+                break;
+            }
         }
-        assert!(client.streams.lock().await.is_none());
+        assert!(!client.is_closed());
+        assert!(client.streams.lock().await.contains_key(&stream.id()));
 
-        let _ = server.shutdown().await;
+        for _turn in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(STREAM_CLOSE_TIMEOUT).await;
+        for _turn in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(client.is_closed(), "missing peer FIN should retire the client session");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn inbound_push_activity_resets_unanswered_heartbeat_timeout() {
+    async fn missing_peer_fin_retires_only_timed_out_stream_in_multiplexed_session() {
         let (client_io, mut peer) = tokio::io::duplex(128 * 1024);
-        let padding = Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap()));
-        let session = Session::new_client(1, Box::new(client_io), padding, DEFAULT_MAX_SESSION_AGE);
-        session.run().await.unwrap();
-        let stream = session.open_stream().await.unwrap();
+        let client = Session::new_client(1, Box::new(client_io), padding(), 2, DEFAULT_MAX_SESSION_AGE);
+        client.run().await.unwrap();
+
+        let mut first = client.open_stream().await.unwrap();
         assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
         assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
-        session.peer_version.store(2, std::sync::atomic::Ordering::Release);
 
-        tokio::time::advance(HEARTBEAT_INTERVAL).await;
-        let request = Frame::read_from(&mut peer).await.unwrap();
-        assert_eq!(request.command, Command::HeartRequest);
-
-        for byte in 0..3 {
-            tokio::time::advance(HEARTBEAT_TIMEOUT - Duration::from_secs(2)).await;
-            let mut push = Frame::new(Command::Push, stream.id());
-            push.data.push(byte);
-            peer.write_all(&push.encode().unwrap()).await.unwrap();
-
-            let mut received = [0u8; 1];
-            assert_eq!(stream.read(&mut received).await.unwrap(), 1);
-            assert_eq!(received[0], byte);
-            for _turn in 0..10 {
-                tokio::task::yield_now().await;
+        let second = client.open_stream().await.unwrap();
+        loop {
+            if Frame::read_from(&mut peer).await.unwrap().command == Command::Syn {
+                break;
             }
-            assert!(!session.is_closed(), "inbound Push activity should reset the heartbeat timeout");
         }
 
-        tokio::time::advance(HEARTBEAT_TIMEOUT + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            session.is_closed(),
-            "session should close after inbound activity stops and no heartbeat response arrives"
-        );
+        first.close().await.unwrap();
+        loop {
+            let frame = Frame::read_from(&mut peer).await.unwrap();
+            if frame.command == Command::Fin {
+                break;
+            }
+        }
+
+        for _turn in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(STREAM_CLOSE_TIMEOUT).await;
+        for _turn in 0..1000 {
+            if !client.streams.lock().await.contains_key(&first.id()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert!(!client.is_closed());
+        assert!(!client.streams.lock().await.contains_key(&first.id()));
+        assert!(client.streams.lock().await.contains_key(&second.id()));
+        assert!(!client.poolable.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[tokio::test]
     async fn peer_transport_close_after_burst_drains_queued_push_frames() {
         let (client_io, mut peer) = tokio::io::duplex(512 * 1024);
-        let padding = Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap()));
-        let session = Session::new_client(1, Box::new(client_io), padding, DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.run().await.unwrap();
         let stream = session.open_stream().await.unwrap();
         assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
@@ -2212,15 +2318,54 @@ pub(crate) mod tests {
             }
             received.extend_from_slice(&buffer[..size]);
         }
-        assert_eq!(received.len(), expected.len());
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inbound_push_activity_resets_unanswered_heartbeat_timeout() {
+        let (client_io, mut peer) = tokio::io::duplex(128 * 1024);
+        let session = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        session.run().await.unwrap();
+        let stream = session.open_stream().await.unwrap();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
+        session.peer_version.store(2, std::sync::atomic::Ordering::Release);
+
+        tokio::time::advance(HEARTBEAT_INTERVAL).await;
+        loop {
+            let frame = Frame::read_from(&mut peer).await.unwrap();
+            if frame.command == Command::HeartRequest {
+                break;
+            }
+        }
+
+        for byte in 0..3 {
+            tokio::time::advance(HEARTBEAT_TIMEOUT - Duration::from_secs(2)).await;
+            let mut push = Frame::new(Command::Push, stream.id());
+            push.data.push(byte);
+            peer.write_all(&push.encode().unwrap()).await.unwrap();
+
+            let mut received = [0u8; 1];
+            assert_eq!(stream.read(&mut received).await.unwrap(), 1);
+            assert_eq!(received[0], byte);
+            for _turn in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!session.is_closed(), "inbound Push activity should reset the heartbeat timeout");
+        }
+
+        tokio::time::advance(HEARTBEAT_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            session.is_closed(),
+            "session should close after inbound activity stops and no heartbeat response arrives"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn inbound_activity_resets_blocked_writer_timeout() {
         let (transport, mut peer, gate) = gated_transport();
-        let padding = Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap()));
-        let session = Session::new_server(1, transport, padding, DEFAULT_MAX_SESSION_AGE);
+        let session = Session::new_server(1, transport, padding(), 1, DEFAULT_MAX_SESSION_AGE);
         session.received_settings.store(true, std::sync::atomic::Ordering::Release);
         session.run().await.unwrap();
         peer.write_all(&Frame::new(Command::Syn, 1).encode().unwrap()).await.unwrap();
@@ -2244,5 +2389,140 @@ pub(crate) mod tests {
         gate.release();
         assert_eq!(write.await.unwrap().unwrap(), 7);
         session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_inbound_stream_backpressures_without_retiring_session() {
+        let (transport, mut peer, _gate) = gated_transport();
+        let padding = Arc::new(RwLock::new(PaddingFactory::new(b"stop=0").unwrap()));
+        let session = Session::new_client(1, transport, padding, 1, DEFAULT_MAX_SESSION_AGE);
+        session.run().await.unwrap();
+        let stream = session.open_stream().await.unwrap();
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Settings);
+        assert_eq!(Frame::read_from(&mut peer).await.unwrap().command, Command::Syn);
+
+        let payload = vec![0x5a; crate::MAX_FRAME_DATA_SIZE];
+        let stream_id = stream.id();
+        let sender = tokio::spawn(async move {
+            for _ in 0..18 {
+                let mut push = Frame::new(Command::Push, stream_id);
+                push.data.clone_from(&payload);
+                peer.write_all(&push.encode().unwrap()).await.unwrap();
+            }
+            peer.write_all(&Frame::new(Command::Fin, stream_id).encode().unwrap())
+                .await
+                .unwrap();
+            peer
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let streams = session.streams.lock().await;
+                let state = streams.get(&stream_id).expect("queue saturation must not retire the stream");
+                if state.push_slots.available_permits() == 0 {
+                    break;
+                }
+                drop(streams);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the full-size frames should saturate the bounded queue");
+        assert!(!session.is_closed());
+
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let size = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer))
+                .await
+                .expect("backpressured payload should resume when the consumer drains")
+                .unwrap();
+            if size == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..size]);
+        }
+        assert_eq!(received.len(), 18 * crate::MAX_FRAME_DATA_SIZE);
+        assert!(received.iter().all(|byte| *byte == 0x5a));
+        let _peer = sender.await.unwrap();
+        assert!(!session.is_closed());
+        let _ = session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_streams_after_session_closed() {
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let client = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(1, Box::new(server_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        client.run().await.unwrap();
+        server.run().await.unwrap();
+
+        let client_stream = client.open_stream().await.unwrap();
+        let _server_stream = server.accept_stream().await.unwrap();
+        client.closed.store(true, std::sync::atomic::Ordering::Release);
+        client.shutdown().await.unwrap();
+
+        assert!(client.streams.lock().await.is_empty());
+        let mut data = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), client_stream.read(&mut data))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        let _ = server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_releases_session_stream() {
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let client = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(1, Box::new(server_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        client.run().await.unwrap();
+        server.run().await.unwrap();
+
+        let client_stream = client.open_stream().await.unwrap();
+        client_stream.write(b"x").await.unwrap();
+        let mut server_stream = server.accept_stream().await.unwrap();
+        let server_close = tokio::spawn(async move {
+            let mut buffer = [0u8; 1];
+            while server_stream.read(&mut buffer).await.unwrap() > 0 {}
+            server_stream.shutdown_write_by_send_fin_to_remote().await.unwrap();
+            server_stream.close().await.unwrap();
+        });
+        drop(client_stream);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !client.streams.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropped stream should be released");
+        server_close.await.unwrap();
+
+        let _ = server.shutdown().await;
+        let _ = client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_stream_fails_after_shutdown() {
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let client = Session::new_client(1, Box::new(client_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        let server = Session::new_server(1, Box::new(server_io), padding(), 1, DEFAULT_MAX_SESSION_AGE);
+        client.run().await.unwrap();
+        server.run().await.unwrap();
+
+        client.shutdown().await.unwrap();
+        let err = client.open_stream().await;
+        assert!(err.is_err());
+        if let Err(err) = &err {
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        assert!(client.streams.lock().await.is_empty());
+
+        let _ = server.shutdown().await;
     }
 }
