@@ -689,7 +689,9 @@ fn tls_config(sni: Option<&str>, cert_path: Option<&Path>, key_path: Option<&Pat
             .ok_or_else(|| Error::new(InvalidData, "failed to parse a supported private key"))?;
 
         let probe_sni_allowlist = extract_dns_names_from_certs(&certs, sni);
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(std::io::Error::other)?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(std::io::Error::other)?;
@@ -704,7 +706,9 @@ fn tls_config(sni: Option<&str>, cert_path: Option<&Path>, key_path: Option<&Pat
     let certified = rcgen::generate_simple_self_signed(vec![sni_name.to_owned()]).map_err(Error::other)?;
     let cert = CertificateDer::from(certified.cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()));
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .map_err(std::io::Error::other)?;
@@ -763,9 +767,12 @@ fn create_probe_target_tls_config() -> std::io::Result<Arc<ClientConfig>> {
     for cert in cert_result.certs {
         root_store.add(cert).map_err(std::io::Error::other)?;
     }
-    Ok(Arc::new(
-        ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth(),
-    ))
+    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 async fn relay_probe_stream<S>(client_addr: SocketAddr, target_host: String, mut inbound: S, prefix: Vec<u8>) -> std::io::Result<()>

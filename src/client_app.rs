@@ -421,8 +421,8 @@ fn http_methods() -> &'static [&'static [u8]] {
 #[cfg(test)]
 mod listener_tests {
     use super::{
-        ListenerProtocol, ProxyConnectionContext, connection_limit_for_descriptors, could_be_http_request_prefix, descriptor_limit_reached,
-        handle_listener_stream, insecure_tls_enabled, is_http_request, listener_supports_protocol, negotiate_socks5_request,
+        ListenerProtocol, ProxyConnectionContext, connection_limit_for_descriptors, could_be_http_request_prefix, handle_listener_stream,
+        insecure_tls_enabled, is_http_request, listener_supports_protocol, negotiate_socks5_request,
     };
     use crate::{Client, DEFAULT_MAX_SESSION_AGE, DEFAULT_SCHEME, Dialer, PaddingFactory};
     use socks_hub_core::{BoxedStream, HttpConnector};
@@ -446,9 +446,9 @@ mod listener_tests {
     #[cfg(unix)]
     #[test]
     fn identifies_descriptor_exhaustion_errors() {
-        assert!(descriptor_limit_reached(&std::io::Error::from_raw_os_error(libc::EMFILE)));
-        assert!(descriptor_limit_reached(&std::io::Error::from_raw_os_error(libc::ENFILE)));
-        assert!(!descriptor_limit_reached(&std::io::Error::from(
+        assert!(super::descriptor_limit_reached(&std::io::Error::from_raw_os_error(libc::EMFILE)));
+        assert!(super::descriptor_limit_reached(&std::io::Error::from_raw_os_error(libc::ENFILE)));
+        assert!(!super::descriptor_limit_reached(&std::io::Error::from(
             std::io::ErrorKind::ConnectionAborted
         )));
     }
@@ -856,7 +856,9 @@ async fn write_stream_all(stream: &Stream, mut bytes: &[u8]) -> std::io::Result<
 fn tls_config(root_cert: Option<&Path>, insecure: bool) -> std::io::Result<Arc<ClientConfig>> {
     let mn = method_name_unstable!();
     if insecure {
-        let mut config = ClientConfig::builder()
+        let mut config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(std::io::Error::other)?
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         config.dangerous().set_certificate_verifier(Arc::new(AnyCertificate));
@@ -885,7 +887,11 @@ fn tls_config(root_cert: Option<&Path>, insecure: bool) -> std::io::Result<Arc<C
         return Err(Error::new(InvalidInput, "No root certificates available for TLS verification"));
     }
 
-    let config = ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

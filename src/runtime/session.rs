@@ -1739,13 +1739,19 @@ pub(crate) mod tests {
             let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
             let certificate = certified.cert.der().clone();
             let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
-            let server_config = rustls::ServerConfig::builder()
+            let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate.clone()], key.into())
                 .unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(certificate).unwrap();
-            let client_config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+            let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
             let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

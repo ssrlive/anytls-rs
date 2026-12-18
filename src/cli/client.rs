@@ -454,8 +454,10 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_listener_schemes() {
-        let mut args = ClientArgs::default();
-        args.listen = "socks4://127.0.0.1:1080".try_into().unwrap();
+        let args = ClientArgs {
+            listen: "socks4://127.0.0.1:1080".try_into().unwrap(),
+            ..Default::default()
+        };
         assert_eq!(args.resolve().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 }

@@ -5,13 +5,14 @@ This script uses your exact proxy command style and requests 100 distinct real U
 """
 
 import argparse
+import math
 import os
 import shutil
 import subprocess
 import sys
 
 PROXY = "socks5h://127.0.0.1:7080"
-TIMEOUT = "30"
+TIMEOUT = "60"
 
 URLS = [
     "https://www.google.com/",
@@ -126,7 +127,17 @@ URLS = [
 URLS = URLS[:100]
 
 
-def run_requests(proxy):
+def parse_timeout(value):
+    try:
+        timeout = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("timeout must be a number of seconds") from error
+    if not math.isfinite(timeout) or timeout < 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite, non-negative number of seconds")
+    return value
+
+
+def run_requests(proxy, timeout=TIMEOUT):
     processes = []
     for url in URLS:
         cmd = [
@@ -134,7 +145,7 @@ def run_requests(proxy):
             "--proxy",
             proxy,
             "--max-time",
-            TIMEOUT,
+            timeout,
             "-L",
             "-sS",
             "-o",
@@ -162,6 +173,13 @@ def run_requests(proxy):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--proxy", default=PROXY, help="SOCKS5H proxy URL")
+    parser.add_argument(
+        "--timeout",
+        default=TIMEOUT,
+        type=parse_timeout,
+        metavar="SECONDS",
+        help=f"maximum time per curl request in seconds (default: {TIMEOUT}; 0 disables the limit)",
+    )
     args = parser.parse_args()
 
     if not shutil.which("curl"):
@@ -170,8 +188,9 @@ def main():
 
     print("Starting 100 concurrent curl requests through SOCKS5H proxy...")
     print(f"proxy={args.proxy}")
+    print(f"timeout={args.timeout}s")
 
-    results = run_requests(args.proxy)
+    results = run_requests(args.proxy, args.timeout)
     ok = sum(1 for _, success, _ in results if success)
     bad = len(results) - ok
 
