@@ -1,3 +1,4 @@
+/anytls.xcframework
 .venv
 /Cargo.lock
 /target

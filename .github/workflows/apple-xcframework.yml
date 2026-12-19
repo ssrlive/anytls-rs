@@ -1,0 +1,121 @@
+name: Apple XCFramework
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.5.6)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build and release Apple XCFramework
+    runs-on: macos-latest
+
+    steps:
+      - name: Set release tag
+        id: release_tag
+        shell: bash
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
+          PUSH_TAG: ${{ github.ref_name }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${MANUAL_TAG}"
+          else
+            tag="${PUSH_TAG}"
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid push tag: $tag (expected v*.*.*)"
+              exit 1
+            fi
+          fi
+
+          tag="$(printf '%s' "$tag" | xargs)"
+          if [ -z "$tag" ]; then
+            echo "Tag must not be empty"
+            exit 1
+          fi
+
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "is_version_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_version_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Create missing tag
+        if: github.event_name == 'workflow_dispatch' && steps.release_tag.outputs.is_version_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        shell: bash
+        run: |
+          git config user.name "GitHub Actions Bot"
+          git config user.email "actions@github.com"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+            git checkout "$TAG"
+            echo "Using existing tag $TAG"
+          elif git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            git push origin "refs/tags/$TAG"
+            git checkout "$TAG"
+            echo "Pushed existing local tag $TAG"
+          else
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+            echo "Created and pushed tag $TAG"
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Apple XCFramework
+        shell: bash
+        run: ./scripts/build-apple.sh
+
+      - name: Package Apple XCFramework
+        env:
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          zip -r "dist/anytls-apple-xcframework.zip" anytls.xcframework
+
+      - name: Upload Release asset
+        if: steps.release_tag.outputs.is_version_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        run: |
+          asset="dist/anytls-apple-xcframework.zip"
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Release $TAG" \
+              --generate-notes
+          fi
+
+          gh release upload "$TAG" "$asset" --clobber
+
+      - name: Upload workflow artifact
+        if: steps.release_tag.outputs.is_version_tag == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: anytls-apple-xcframework-${{ steps.release_tag.outputs.tag }}
+          path: dist/anytls-apple-xcframework.zip
+          if-no-files-found: error
